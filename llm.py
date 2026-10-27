@@ -113,7 +113,7 @@ def provider_name(model: str, endpoint: str = "local") -> str:
     return endpoint or "local"
 
 
-def _gemini_payload(messages: list[dict], json_mode: bool = False) -> dict:
+def _gemini_payload(messages: list[dict], json_mode: bool = False, temperature: float | None = None) -> dict:
     system_parts = []
     contents = []
     for msg in messages:
@@ -129,12 +129,18 @@ def _gemini_payload(messages: list[dict], json_mode: bool = False) -> dict:
     payload: dict = {"contents": contents}
     if system_parts:
         payload["system_instruction"] = {"parts": system_parts}
+    config: dict = {}
     if json_mode:
-        payload["generationConfig"] = {"responseMimeType": "application/json"}
+        config["responseMimeType"] = "application/json"
+    if temperature is not None:
+        config["temperature"] = temperature
+    if config:
+        payload["generationConfig"] = config
     return payload
 
 
-def _chat_gemini(model: str, messages: list[dict], json_mode: bool = False) -> str:
+def _chat_gemini(model: str, messages: list[dict], json_mode: bool = False,
+                 temperature: float | None = None) -> str:
     api_key = gemini_api_key()
     if not api_key:
         raise LLMError("GEMINI_API belum diatur di .env.")
@@ -144,7 +150,7 @@ def _chat_gemini(model: str, messages: list[dict], json_mode: bool = False) -> s
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    body = json.dumps(_gemini_payload(messages, json_mode=json_mode)).encode("utf-8")
+    body = json.dumps(_gemini_payload(messages, json_mode=json_mode, temperature=temperature)).encode("utf-8")
     request = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
@@ -176,7 +182,8 @@ def _chat_gemini(model: str, messages: list[dict], json_mode: bool = False) -> s
     return text
 
 
-def _chat_ollama(model: str, messages: list[dict], endpoint: str = "local", json_mode: bool = False) -> str:
+def _chat_ollama(model: str, messages: list[dict], endpoint: str = "local", json_mode: bool = False,
+                 temperature: float | None = None) -> str:
     try:
         base, api_key, key_var = embed._endpoint_config(endpoint)
         headers = embed._auth_headers(base, api_key, key_var)
@@ -184,6 +191,8 @@ def _chat_ollama(model: str, messages: list[dict], endpoint: str = "local", json
         raise LLMError(str(e)) from e
     req_body: dict = {"model": model, "messages": messages, "stream": False,
                       "options": {"num_ctx": NUM_CTX}}
+    if temperature is not None:
+        req_body["options"]["temperature"] = temperature
     if json_mode:
         req_body["format"] = "json"
     body = json.dumps(req_body).encode("utf-8")
@@ -210,7 +219,8 @@ def _chat_ollama(model: str, messages: list[dict], endpoint: str = "local", json
     return content
 
 
-def _chat_openrouter(model: str, messages: list[dict], json_mode: bool = False) -> str:
+def _chat_openrouter(model: str, messages: list[dict], json_mode: bool = False,
+                     temperature: float | None = None) -> str:
     api_key = openrouter_api_key()
     if not api_key:
         raise LLMError("OPEN_ROUTER belum diatur di .env.")
@@ -223,6 +233,8 @@ def _chat_openrouter(model: str, messages: list[dict], json_mode: bool = False) 
         "Authorization": f"Bearer {api_key}",
     }
     req_body: dict = {"model": clean_model, "messages": messages, "max_tokens": MAX_TOKENS}
+    if temperature is not None:
+        req_body["temperature"] = temperature
     if json_mode:
         req_body["response_format"] = {"type": "json_object"}
     body = json.dumps(req_body).encode("utf-8")
@@ -255,10 +267,13 @@ def _chat_openrouter(model: str, messages: list[dict], json_mode: bool = False) 
     return content
 
 
-def chat(model: str, messages: list[dict], endpoint: str = "local", json_mode: bool = False) -> str:
+def chat(model: str, messages: list[dict], endpoint: str = "local", json_mode: bool = False,
+         temperature: float | None = None) -> str:
     resolved = resolve_model(model)
+    # temperature hanya diteruskan bila diminta, sehingga jalur chat biasa tidak berubah
+    extra = {} if temperature is None else {"temperature": temperature}
     if _is_openrouter(resolved, endpoint):
-        return _chat_openrouter(resolved, messages, json_mode=json_mode)
+        return _chat_openrouter(resolved, messages, json_mode=json_mode, **extra)
     if _is_gemini(resolved, endpoint):
-        return _chat_gemini(resolved, messages, json_mode=json_mode)
-    return _chat_ollama(resolved, messages, endpoint, json_mode=json_mode)
+        return _chat_gemini(resolved, messages, json_mode=json_mode, **extra)
+    return _chat_ollama(resolved, messages, endpoint, json_mode=json_mode, **extra)

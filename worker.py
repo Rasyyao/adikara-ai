@@ -172,21 +172,25 @@ def _process_chat_reply(conn, payload: dict, embed_model: str, embed_endpoint: s
         """SELECT 1 FROM chat_materials cm JOIN materials m ON m.id = cm.material_id
            WHERE cm.chat_id = %s AND m.status = 'extracted' LIMIT 1""", (chat_id,)).fetchone()
     log.info("  chat=%s riwayat=%d berkas_gagal=%d berkas_siap=%s", chat_id, len(history), len(failed), bool(ready))
-    chunks = []
-    if ready:
-        with _step("ambil konteks", top=CONTEXT_CHUNKS):
-            chunks = store.retrieve(conn, chat_id, history[-1]["content"], CONTEXT_CHUNKS, embed_model, embed_endpoint)
-        log.info("  konteks: %d potongan", len(chunks))
-    web_results = []
-    if chat_model != "fake-chat":
-        with _step("cari web"):
-            web_results = prompt.search_web_context(history[-1]["content"])
-        log.info("  web: %d hasil", len(web_results))
-
     user_query = history[-1]["content"]
     is_mindmap_req = chat_model != "fake-chat" and any(
         kw in user_query.lower() for kw in ("mindmap", "mind map", "peta konsep")
     )
+    chunks = []
+    if ready and is_mindmap_req:
+        # mindmap butuh cakupan utuh: ambil semua chunk berurutan, bukan top-k similarity
+        with _step("ambil seluruh konteks"):
+            chunks = store.retrieve_all(conn, chat_id, embed_model)
+        log.info("  konteks mindmap: %d potongan (seluruh dokumen)", len(chunks))
+    elif ready:
+        with _step("ambil konteks", top=CONTEXT_CHUNKS):
+            chunks = store.retrieve(conn, chat_id, user_query, CONTEXT_CHUNKS, embed_model, embed_endpoint)
+        log.info("  konteks: %d potongan", len(chunks))
+    web_results = []
+    if chat_model != "fake-chat" and not is_mindmap_req:
+        with _step("cari web"):
+            web_results = prompt.search_web_context(user_query)
+        log.info("  web: %d hasil", len(web_results))
 
     with _step("panggil LLM", model=chat_model, endpoint=chat_endpoint):
         if is_mindmap_req:
@@ -196,7 +200,6 @@ def _process_chat_reply(conn, payload: dict, embed_model: str, embed_endpoint: s
                 chunks,
                 model=chat_model,
                 endpoint=chat_endpoint,
-                web_results=web_results,
             )
             answer = "```mindmap\n" + json.dumps(mm_data, ensure_ascii=False, indent=2) + "\n```"
         else:

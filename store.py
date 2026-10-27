@@ -94,3 +94,18 @@ def retrieve_material(conn: psycopg.Connection, material_id: str, query: str, k:
         (vec, material_id, model, vec, min_score, vec, k),
     ).fetchall()
     return _rows_to_chunks(rows)
+
+
+def retrieve_all(conn: psycopg.Connection, chat_id: str, model: str = embed.FINAL_MODEL) -> list[dict]:
+    """Semua chunk dari materi yang dilampirkan ke chat ini, berurutan sesuai isi dokumen.
+    Untuk tugas yang butuh cakupan utuh (mis. mindmap) di mana top-k similarity pasti menghilangkan bagian materi."""
+    rows = conn.execute(
+        """SELECT mc.id::text, m.title, mc.label, mc.text, 1.0
+           FROM chat_materials cm
+           JOIN materials m ON m.id = cm.material_id
+           JOIN material_chunks mc ON mc.material_id = cm.material_id
+           WHERE cm.chat_id = %s AND mc.embedding_model = %s AND m.status = 'extracted'
+           ORDER BY m.created_at, m.id, mc.chunk_index""",
+        (chat_id, model),
+    ).fetchall()
+    return _rows_to_chunks(rows)
