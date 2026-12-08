@@ -51,3 +51,28 @@ def fetch(key: str) -> tempfile.TemporaryDirectory:
         tmp.cleanup()
         raise
     return tmp
+
+
+def upload(key: str, data: bytes, content_type: str) -> None:
+    """Unggah byte `data` ke objek `key` di R2."""
+    try:
+        _client().put_object(
+            Bucket=os.environ["R2_BUCKET"],
+            Key=key,
+            Body=data,
+            ContentType=content_type,
+        )
+    except StorageError:
+        raise
+    except Exception as e:
+        raise StorageError("Materi gagal disimpan ke penyimpanan.") from e
+
+
+def remove(key: str) -> None:
+    """Hapus objek `key` dari R2."""
+    try:
+        _client().delete_object(Bucket=os.environ["R2_BUCKET"], Key=key)
+    except StorageError:
+        raise
+    except Exception as e:
+        raise StorageError("Berkas gagal dihapus dari penyimpanan.") from e

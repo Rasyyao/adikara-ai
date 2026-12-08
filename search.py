@@ -89,8 +89,9 @@ def format_results(query: str, hits: list[dict], target_label: str,
     else:
         for rank, h in enumerate(hits, start=1):
             title = f"{h['title']} — " if h.get("title") else ""
+            neighbor_tag = " (tetangga)" if h.get("hit") is False else ""
             lines.append(
-                f"--- #{rank} | skor: {h['score']:.4f} | {title}{h['label']} | id: {h['id']} ---\n"
+                f"--- #{rank} | skor: {h['score']:.4f} | {title}{h['label']}{neighbor_tag} | id: {h['id']} ---\n"
                 f"{h['text']}\n"
             )
     if web_results is not None:
@@ -102,11 +103,17 @@ def format_results(query: str, hits: list[dict], target_label: str,
 
 def run_search(conn, query: str, material_id: str | None = None, chat_id: str | None = None,
                file_path: str | Path | None = None, k: int = 5, min_score: float = 0.0,
-               model: str = embed.FINAL_MODEL, endpoint: str = "local") -> tuple[list[dict], str]:
+               model: str = embed.FINAL_MODEL, endpoint: str = "local",
+               context: bool = False) -> tuple[list[dict], str]:
     if sum(bool(x) for x in (chat_id, material_id, file_path)) > 1:
         raise store.StoreError("Pilih salah satu: --file, --material, atau --chat.")
     if chat_id:
-        hits = store.retrieve(conn, chat_id, query, k=k, model=model, endpoint=endpoint, min_score=min_score)
+        if context:
+            hits = store.retrieve_context(conn, chat_id, query, k=k, model=model,
+                                          endpoint=endpoint, neighbors=1, min_score=min_score)
+        else:
+            hits = store.retrieve(conn, chat_id, query, k=k, model=model,
+                                  endpoint=endpoint, min_score=min_score)
         return hits, f"chat {chat_id}"
     if file_path:
         material_id, title = index_local_file(conn, file_path, model=model, endpoint=endpoint)
@@ -126,9 +133,14 @@ def run_search(conn, query: str, material_id: str | None = None, chat_id: str | 
             )
     else:
         target = f"material {material_id}"
-    hits = store.retrieve_material(
-        conn, material_id, query, k=k, model=model, endpoint=endpoint, min_score=min_score
-    )
+    if context:
+        hits = store.retrieve_material_context(
+            conn, material_id, query, k=k, model=model, endpoint=endpoint, neighbors=1, min_score=min_score
+        )
+    else:
+        hits = store.retrieve_material(
+            conn, material_id, query, k=k, model=model, endpoint=endpoint, min_score=min_score
+        )
     return hits, target
 
 
@@ -250,8 +262,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--file", help="berkas lokal (PDF/PPTX/DOCX) untuk diindeks langsung ke Postgres tanpa R2/auth")
     parser.add_argument("--material", help="UUID materi yang sudah ada di Postgres")
     parser.add_argument("--chat", help="UUID chat untuk mencari hanya di materi chat_materials")
-    parser.add_argument("--k", type=int, default=5, help="jumlah top-k chunk (bawaan: 5)")
+    parser.add_argument("--k", type=int, default=8, help="jumlah top-k chunk (bawaan: 8)")
     parser.add_argument("--min-score", type=float, default=0.0, help="batas skor kemiripan minimum (bawaan: 0.0)")
+    parser.add_argument("--no-context", action="store_true",
+                        help="nonaktifkan perluasan chunk tetangga (hanya tampilkan top-k)")
     parser.add_argument("--model", default=embed.FINAL_MODEL, help=f"model embedding (bawaan: {embed.FINAL_MODEL})")
     parser.add_argument("--endpoint", default="local", help="endpoint Ollama untuk embedding (bawaan: local)")
     parser.add_argument("--chat-model", help=f"model LLM tunggal untuk jawaban (bawaan: {llm.DEFAULT_CHAT_MODEL})")
@@ -279,6 +293,7 @@ def main(argv: list[str] | None = None) -> None:
                 min_score=args.min_score,
                 model=args.model,
                 endpoint=args.endpoint,
+                context=not args.no_context,
             )
     except (store.StoreError, embed.EmbedError, ExtractionError) as e:
         sys.exit(f"Gagal: {e}")

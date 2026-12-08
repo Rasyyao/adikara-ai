@@ -7,3 +7,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 test/
+logs/
+.agents/
+CLAUDE.md
+AGENTS.md

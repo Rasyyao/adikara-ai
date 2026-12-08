@@ -3,3 +3,4 @@ pytest
 psycopg[binary]
 pgvector
 boto3
+markitdown[pdf,docx,pptx]

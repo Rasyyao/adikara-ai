@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import sys
+import urllib.parse
 
 import embed
 import llm
@@ -20,6 +21,18 @@ SUBTOPICS = (1, 3)         # cakupan per materi (level 2)
 INSTANCES = (1, 2)         # contoh/kasus per cakupan (level 3)
 MAX_ATTEMPTS = 2
 NODE_TYPES = ("root", "materi", "cakupan", "contoh")
+MAX_TOPIC_CHARS = 120
+MIN_WEB_SOURCES = 2
+MIN_EXCERPT_CHARS = 80
+MAX_EXCERPT_CHARS = 3000
+
+WEB_GATHER_PROMPT = (
+    "Cari di internet bahan ajar yang akurat tentang: {topic}. "
+    "Utamakan sumber pendidikan tepercaya (dokumentasi resmi, MDN, situs universitas/kursus, Wikipedia). "
+    "Tulis kerangka untuk siswa SMA/SMK: 5–7 subtopik berurutan dari dasar ke lanjut; "
+    "tiap subtopik: judul (### Judul), 2–4 poin penting, dan 1 contoh (kode bila relevan). "
+    "Sebutkan sumber yang dipakai."
+)
 
 MINDMAP_SYSTEM = f"""Kamu menyusun mindmap pembelajaran dari dokumen yang diunggah guru. Isi mindmap HANYA berasal dari bagian "MATERI"; jangan menambah konsep dari luar dokumen.
 
@@ -37,6 +50,23 @@ Keluarkan HANYA JSON valid: {{"title": str, "nodes": [...]}}. Setiap node:
 - "label": untuk type "materi" dan "cakupan", SALIN judul persis dari DAFTAR JUDUL DOKUMEN (boleh dibuang nomor/huruf penomorannya, jangan ganti kata, tanpa keterangan \"(Halaman ...)\"); bila tidak ada judul yang cocok, tulis 2-5 kata dari istilah di MATERI. Untuk "contoh": 2-5 kata
 - "text": kalimat PERMINTAAN yang akan dikirim pengguna ke chat saat node diklik, mis. "Jelaskan konsep X dengan contoh sederhana." Bukan rangkuman jawaban.
 - "source": label halaman/slide dari MATERI tempat topik itu berada (mis. "Halaman 20-21"); kosongkan bila gabungan beberapa bagian."""
+
+MINDMAP_WEB_SYSTEM = f"""Kamu menyusun mindmap pembelajaran dari hasil pencarian internet di bagian "MATERI" (berisi kerangka topik dan kutipan dari beberapa situs web). Isi mindmap HANYA berasal dari bagian "MATERI"; jangan menambah konsep dari luar MATERI.
+
+Struktur WAJIB (4 level, selalu sama):
+- level 0, type "root": SATU node, judul keseluruhan topik.
+- level 1, type "materi": {TOPICS[0]}-{TOPICS[1]} materi/subtopik utama, berurutan dari dasar ke lanjut sesuai MATERI.
+- level 2, type "cakupan": {SUBTOPICS[0]}-{SUBTOPICS[1]} sub-materi per materi, yaitu apa saja yang tercakup di materi itu.
+- level 3, type "contoh": {INSTANCES[0]}-{INSTANCES[1]} instance per cakupan (contoh, kasus, rumus, sintaks, atau latihan) yang benar-benar ada di MATERI. Pilih yang paling penting; jika tidak ada contoh eksplisit, pakai poin kunci cakupan itu dari MATERI (jangan mengarang di luar MATERI).
+Bagi materi secara merata: seluruh bagian MATERI harus terwakili, bukan hanya bagian awal.
+
+Keluarkan HANYA JSON valid: {{"title": str, "nodes": [...]}}. Setiap node:
+- "id": unik ("n1", "n2", ...), urut dari root
+- "parent_id": null untuk root, selain itu id induk (induk root = level 0, dst; tidak boleh melompat level)
+- "type": salah satu "root" | "materi" | "cakupan" | "contoh"
+- "label": istilah bahasa Indonesia yang ringkas (2-5 kata) dari MATERI.
+- "text": kalimat PERMINTAAN yang akan dikirim pengguna ke chat saat node diklik, mis. "Jelaskan konsep X dengan contoh sederhana." Bukan rangkuman jawaban.
+- "source": domain situs web persis seperti yang tertulis di label MATERI tempat isi node berasal (mis. "developer.mozilla.org"); kosongkan ("") bila berasal dari rangkuman umum atau gabungan beberapa situs."""
 
 OUTLINE_SYSTEM = """Kamu membaca satu bagian dokumen pembelajaran dan mengekstrak kerangkanya. Gunakan HANYA isi bagian itu.
 Keluarkan HANYA JSON valid: {"topics": [{"topic": str, "source": str, "scopes": [{"scope": str, "instances": [str]}]}]}
@@ -114,9 +144,9 @@ def _clean_json(raw: str) -> dict:
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as e:
-        raise llm.LLMError(f"LLM tidak mengembalikan JSON yang valid: {e}") from e
+        raise llm.LLMError(f"LLM tidak mengembalikan JSON yang valid: {e}", kind="invalid_json") from e
     if not isinstance(data, dict):
-        raise llm.LLMError("JSON harus berupa objek.")
+        raise llm.LLMError("JSON harus berupa objek.", kind="invalid_json")
     return data
 
 
@@ -132,15 +162,161 @@ def build_mindmap_messages(query: str, material: str, headings: list[str] | None
     ]
 
 
-def summarize_outline(chunks: list[dict], model: str, endpoint: str) -> str:
-    """Tahap map: kerangka (materi > cakupan > contoh) dari tiap bagian dokumen, digabung menjadi satu teks berurutan."""
-    parts = []
-    for batch in _batches(chunks):
+def _build_web_messages(query: str, material: str) -> list[dict]:
+    user_prompt = (
+        f"Permintaan pengguna: {query}\n"
+        "Susun mindmap topik ini dari sumber internet sesuai struktur 4 level yang ditetapkan. "
+        "Field 'text' tiap node adalah kalimat permintaan lanjutan, bukan rangkuman."
+    )
+    return [
+        {"role": "system", "content": f"{MINDMAP_WEB_SYSTEM}\n\nMATERI:\n{material}"},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+_TOPIC_TRIGGER_RE = re.compile(
+    r"\b(?:"
+    r"dari\s+materi(?:\s+(?:ini|tadi))?|"
+    r"dari\s+penjelasan(?:\s+(?:ini|tadi))?|"
+    r"peta\s+konsep|"
+    r"mind\s?map|"
+    r"untuk\s+saya|"
+    r"tolong|"
+    r"buat(?:kan|lah)?|"
+    r"bikin(?:kan|in)?|"
+    r"susun(?:kan)?|"
+    r"generate|"
+    r"tentang|"
+    r"mengenai|"
+    r"dong|"
+    r"ya"
+    r")\b",
+    re.IGNORECASE,
+)
+_TOPIC_END_PUNCT = " \t\r\n.,!?;:—–-\"'`"
+_TOPIC_STOPWORDS = frozenset({
+    "yang", "untuk", "dari", "dengan", "pada", "dalam", "atau", "juga", "saja",
+    "dulu", "tadi", "lagi", "baru", "saya", "kami", "kita", "kamu", "anda",
+    "bisa", "akan", "sudah", "belum", "tidak", "bukan", "oleh", "agar",
+    "supaya", "seperti", "tersebut", "sekarang", "mohon", "bantu", "coba",
+    "materi", "topik", "penjelasan", "pembahasan", "lengkap", "singkat",
+    "ringkas", "sederhana", "please", "this", "that", "about", "from",
+})
+_STRUCTURED_BLOCK_RE = re.compile(r"```(?:mindmap|visual|assessment)\b", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_HEADING_MD_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _clean_topic(text: str) -> str | None:
+    """Bersihkan frasa pemicu dari pesan pengguna; kembalikan topik bila cukup bermakna."""
+    cleaned = _TOPIC_TRIGGER_RE.sub(" ", text)
+    cleaned = " ".join(cleaned.split()).strip(_TOPIC_END_PUNCT)
+    cleaned = " ".join(cleaned.split()).strip(_TOPIC_END_PUNCT)
+    if not cleaned or not any(ch.isalpha() for ch in cleaned):
+        return None
+    words = cleaned.split()
+    if len(words) >= 2:
+        return cleaned[:MAX_TOPIC_CHARS].strip()
+    word = words[0]
+    if sum(ch.isalpha() for ch in word) >= 4 and word.lower() not in _TOPIC_STOPWORDS:
+        return cleaned[:MAX_TOPIC_CHARS].strip()
+    return None
+
+
+def _assistant_topic(text: str) -> str | None:
+    """Ambil topik dari judul Markdown pertama atau kalimat pertama balasan asisten biasa."""
+    if not text or _STRUCTURED_BLOCK_RE.search(text):
+        return None
+    plain = _CODE_FENCE_RE.sub("", text)
+    heading = _HEADING_MD_RE.search(plain)
+    if heading:
+        title = re.sub(r"\s+#+\s*$", "", heading.group(1)).strip(" *_`")
+        title = " ".join(title.split())
+        if title:
+            return title[:MAX_TOPIC_CHARS].strip()
+    stripped = plain.strip()
+    if not stripped:
+        return None
+    first = re.split(r"(?<=[.!?])\s+|\n+", stripped, maxsplit=1)[0]
+    first = " ".join(first.split())
+    return first[:MAX_TOPIC_CHARS].strip() or None
+
+
+def mindmap_topic(history: list[dict]) -> str | None:
+    """Tentukan topik mindmap dari pesan pengguna terakhir, pesan sebelumnya, atau balasan asisten terakhir."""
+    user_msgs = [m["content"] for m in history if m.get("role") == "user" and isinstance(m.get("content"), str)]
+    if user_msgs:
+        topic = _clean_topic(user_msgs[-1])
+        if topic:
+            return topic
+    if len(user_msgs) >= 2:
+        topic = _clean_topic(user_msgs[-2])
+        if topic:
+            return topic
+    asst_msgs = [m["content"] for m in history if m.get("role") == "assistant" and isinstance(m.get("content"), str)]
+    if asst_msgs:
+        return _assistant_topic(asst_msgs[-1])
+    return None
+
+
+def _domain(url: str) -> str:
+    return urllib.parse.urlparse(url).netloc.lower().removeprefix("www.")
+
+
+def collect_web_material(topic: str, model: str, endpoint: str) -> tuple[list[dict], list[dict]]:
+    """Cari bahan ajar di internet lewat plugin web OpenRouter; kembalikan (pseudo-chunks, daftar sumber)."""
+    content, cites = llm.chat_with_sources(
+        model,
+        [{"role": "user", "content": WEB_GATHER_PROMPT.format(topic=topic)}],
+        endpoint=endpoint,
+    )
+    if len(cites) < MIN_WEB_SOURCES:
+        raise llm.LLMError("Sumber internet yang ditemukan terlalu sedikit untuk menyusun mindmap.")
+
+    chunks = [{"id": "web-0", "title": "Pencarian internet", "label": "Rangkuman web", "text": content}]
+    sources = []
+    for i, cite in enumerate(cites, 1):
+        dom = _domain(cite["url"])
+        sources.append({"title": cite["title"], "url": cite["url"], "domain": dom})
+        excerpt = (cite.get("content") or "").strip()
+        if len(excerpt) >= MIN_EXCERPT_CHARS:
+            chunks.append({
+                "id": f"web-{i}",
+                "title": cite["title"],
+                "label": dom,
+                "text": excerpt[:MAX_EXCERPT_CHARS],
+            })
+    return chunks, sources
+
+
+def _outline_topics(batch: list[dict], model: str, endpoint: str) -> list:
+    """Kerangka satu kelompok chunk. Bila JSON rusak (mis. terpotong di max_tokens), kelompok dibelah dua lalu
+    tiap belahan diekstrak terpisah: keluaran lebih pendek dan prompt berbeda. Satu chunk dicoba MAX_ATTEMPTS kali."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         raw = llm.chat(model, [
             {"role": "system", "content": f"{OUTLINE_SYSTEM}\n\nMATERI:\n{_material_text(batch)}"},
             {"role": "user", "content": "Ekstrak kerangka bagian ini."},
         ], endpoint=endpoint, json_mode=True, temperature=TEMPERATURE)
-        for t in _clean_json(raw).get("topics") or []:
+        try:
+            return _clean_json(raw).get("topics") or []
+        except llm.LLMError as e:
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                log.warning("kerangka %d potongan ditolak (%s); dibelah menjadi %d + %d",
+                            len(batch), e, mid, len(batch) - mid)
+                return (_outline_topics(batch[:mid], model, endpoint)
+                        + _outline_topics(batch[mid:], model, endpoint))
+            log.warning("kerangka 1 potongan percobaan %d/%d ditolak: %s", attempt, MAX_ATTEMPTS, e)
+            if attempt == MAX_ATTEMPTS:
+                raise
+    return []
+
+
+def summarize_outline(chunks: list[dict], model: str, endpoint: str) -> str:
+    """Tahap map: kerangka (materi > cakupan > contoh) dari tiap bagian dokumen, digabung menjadi satu teks berurutan."""
+    parts = []
+    for batch in _batches(chunks):
+        for t in _outline_topics(batch, model, endpoint):
             if not isinstance(t, dict) or not t.get("topic"):
                 continue
             lines = [f"* {t['topic']} ({t.get('source') or '-'})"]
@@ -227,27 +403,13 @@ def parse_mindmap_json(raw: str, fallback_title: str = "Mindmap", strict: bool =
     return {"title": str(data.get("title") or fallback_title).strip(), "nodes": normalized_nodes, "edges": edges}
 
 
-def generate_mindmap(query: str, chunks: list[dict], model: str | None = None,
-                     endpoint: str | None = None, web_results: list[dict] | None = None) -> dict:
-    """Mindmap dari SELURUH chunk dokumen (bukan top-k). web_results diabaikan: mindmap harus murni dari dokumen."""
-    default_model, default_endpoint = worker._chat_config()
-    used_model = llm.resolve_model(model or default_model or llm.DEFAULT_CHAT_MODEL)
-    used_endpoint = endpoint or (default_endpoint if not model else "local")
-    if not chunks:
-        raise llm.LLMError("Tidak ada materi untuk dibuat mindmap.")
-
-    batches = _batches(chunks)
-    # dokumen kecil: kirim teks lengkap; dokumen besar: kerangka per bagian agar tidak ada bagian yang terbuang
-    material = _material_text(chunks) if len(batches) == 1 else summarize_outline(chunks, used_model, used_endpoint)
-    log.info("mindmap: %d chunk, %d bagian, %d karakter materi", len(chunks), len(batches), len(material))
-
-    messages = build_mindmap_messages(query, material, extract_headings(chunks))
+def _generate(messages: list[dict], query: str, model: str, endpoint: str) -> dict:
+    """Panggil LLM untuk menyusun JSON mindmap, validasi, dan coba ulang bila struktur ditolak."""
     last_error: llm.LLMError | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        raw = llm.chat(used_model, messages, endpoint=used_endpoint, json_mode=True, temperature=TEMPERATURE)
+        raw = llm.chat(model, messages, endpoint=endpoint, json_mode=True, temperature=TEMPERATURE)
         try:
-            result = parse_mindmap_json(raw, fallback_title=query)
-            break
+            return parse_mindmap_json(raw, fallback_title=query)
         except llm.LLMError as e:
             last_error = e
             log.warning("mindmap percobaan %d/%d ditolak: %s", attempt, MAX_ATTEMPTS, e)
@@ -255,10 +417,56 @@ def generate_mindmap(query: str, chunks: list[dict], model: str | None = None,
                 {"role": "assistant", "content": raw},
                 {"role": "user", "content": f"JSON ditolak: {e}. Perbaiki dan keluarkan ulang JSON lengkap."},
             ]
+    raise last_error
+
+
+def generate_mindmap(query: str, chunks: list[dict], model: str | None = None,
+                     endpoint: str | None = None, web_results: list[dict] | None = None,
+                     web_sources: list[dict] | None = None) -> dict:
+    """Mindmap dari SELURUH chunk dokumen (bukan top-k), atau dari sumber internet bila web_sources diberikan."""
+    default_model, default_endpoint = worker._chat_config()
+    used_model = llm.resolve_model(model or default_model or llm.DEFAULT_CHAT_MODEL)
+    used_endpoint = endpoint or (default_endpoint if not model else "local")
+    if not chunks:
+        raise llm.LLMError("Tidak ada materi untuk dibuat mindmap.")
+
+    if web_sources is not None:
+        material = _material_text(chunks)
+        log.info("mindmap web: %d potongan, %d sumber, %d karakter materi",
+                 len(chunks), len(web_sources), len(material))
+        messages = _build_web_messages(query, material)
     else:
-        raise last_error
+        batches = _batches(chunks)
+        # dokumen kecil: kirim teks lengkap; dokumen besar: kerangka per bagian agar tidak ada bagian yang terbuang
+        material = _material_text(chunks) if len(batches) == 1 else summarize_outline(chunks, used_model, used_endpoint)
+        log.info("mindmap: %d chunk, %d bagian, %d karakter materi", len(chunks), len(batches), len(material))
+        messages = build_mindmap_messages(query, material, extract_headings(chunks))
+
+    result = _generate(messages, query, used_model, used_endpoint)
+    if web_sources is not None:
+        allowed = {s["domain"] for s in web_sources}
+        for node in result["nodes"]:
+            if node["source"] not in allowed:
+                node["source"] = None
+                node["data"]["source"] = None
     result["model"] = used_model
     return result
+
+
+def to_reply(mindmap: dict, sources: list[dict]) -> str:
+    """Format mindmap dari sumber internet beserta daftar sumbernya sebagai balasan chat."""
+    lines = []
+    for s in sources:
+        url = str(s.get("url") or "")
+        if not url or ")" in url or any(ch.isspace() for ch in url):
+            continue
+        title = str(s.get("title") or url).replace("[", "(").replace("]", ")")
+        lines.append(f"{len(lines) + 1}. [{title}]({url})")
+    return (
+        "Belum ada materi di percakapan ini, jadi mindmap disusun dari sumber internet berikut.\n\n"
+        "```mindmap\n" + json.dumps(mindmap, ensure_ascii=False, indent=2) + "\n```\n\n"
+        "**Sumber internet:**\n" + "\n".join(lines)
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
